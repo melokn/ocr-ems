@@ -1,16 +1,11 @@
-
-
 import re
 import cv2
 import pytesseract
 
-
 pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
 
-
 def capturar_frame(fonte=0):
-    
     cap = cv2.VideoCapture(fonte)
     ok, frame = cap.read()
     cap.release()
@@ -19,32 +14,35 @@ def capturar_frame(fonte=0):
     return frame
 
 
-
 def preprocessar_imagem(frame, roi=None):
-    
     if roi is not None:
         x, y, w, h = roi
         frame = frame[y:y + h, x:x + w]
 
     cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-   
-    cinza = cv2.resize(cinza, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    altura = cinza.shape[0]
+    if altura < 200:
+        fator = 3
+    elif altura < 500:
+        fator = 2
+    else:
+        fator = 1
 
-    
+    if fator > 1:
+        cinza = cv2.resize(cinza, None, fx=fator, fy=fator, interpolation=cv2.INTER_CUBIC)
+
     _, binarizado = cv2.threshold(
         cinza, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
     )
 
-    
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 1))
     fechado = cv2.morphologyEx(binarizado, cv2.MORPH_CLOSE, kernel)
 
     return fechado
 
 
 def extrair_texto(imagem_processada):
-
     config = (
         "--psm 6 "
         "-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -53,10 +51,8 @@ def extrair_texto(imagem_processada):
     return texto.strip()
 
 
-
-TEMPLATE_LOTE = "LDLDDDD"   
-TEMPLATE_DATA = "LDDDD"     
-
+TEMPLATE_LOTE = "LDLDDDD"
+TEMPLATE_DATA = "LDDDD"
 
 CONFUSAO_PARA_DIGITO = {
     "O": "0", "Q": "0", "D": "0",
@@ -72,7 +68,6 @@ CONFUSAO_PARA_LETRA = {
 
 
 def _corrigir_por_template(candidato, template):
-   
     if len(candidato) != len(template):
         return None
 
@@ -96,7 +91,6 @@ def _corrigir_por_template(candidato, template):
 
 
 def _buscar_candidato(bloco_texto, template):
-   
     tamanho = len(template)
     bloco = bloco_texto.upper().replace(" ", "")
     candidatos_brutos = re.findall(rf"[A-Z0-9]{{{tamanho}}}", bloco)
@@ -109,22 +103,32 @@ def _buscar_candidato(bloco_texto, template):
     return None
 
 
+def _buscar_data(linha):
+    bloco = linha.strip().upper()
+    if len(bloco) < 5:
+        return None
+
+    prefixo = bloco[:3]
+    sufixo = bloco[-2:]
+    candidato = prefixo + sufixo
+
+    return _corrigir_por_template(candidato, TEMPLATE_DATA)
+
+
 def extrair_dados_cartucho(texto_ocr):
-   
     linhas = [l for l in texto_ocr.splitlines() if l.strip()]
 
     if len(linhas) < 3:
-        return None  
+        return None
 
     return {
         "lote": _buscar_candidato(linhas[0], TEMPLATE_LOTE),
-        "fabricacao": _buscar_candidato(linhas[1], TEMPLATE_DATA),
-        "validade": _buscar_candidato(linhas[2], TEMPLATE_DATA),
+        "fabricacao": _buscar_data(linhas[1]),
+        "validade": _buscar_data(linhas[2]),
     }
 
 
 def extrair_dados_blister(texto_ocr):
-    
     texto = texto_ocr.strip()
     campos = texto.split()
 
@@ -133,14 +137,12 @@ def extrair_dados_blister(texto_ocr):
 
     return {
         "lote": _buscar_candidato(campos[0], TEMPLATE_LOTE),
-        "fabricacao": None,  # blister não imprime fabricação
-        "validade": _buscar_candidato(campos[1], TEMPLATE_DATA),
+        "fabricacao": None,
+        "validade": _buscar_data(campos[1]),
     }
 
 
-
 def _parse_mes_ano(data_str):
-   
     if data_str is None:
         return None
     mes = int(data_str[1:3])
@@ -150,8 +152,7 @@ def _parse_mes_ano(data_str):
     return (ano, mes)
 
 
-def validar_dados(dados, lote_mae):
-    
+def validar_dados(dados, lote_mae, fabricacao_esperada=None, validade_esperada=None):
     motivos = []
 
     if dados is None or dados.get("lote") is None:
@@ -159,6 +160,14 @@ def validar_dados(dados, lote_mae):
 
     if dados["lote"] != lote_mae.strip().upper():
         motivos.append("lote divergente do lote-mãe")
+
+    if fabricacao_esperada is not None:
+        if dados.get("fabricacao") != fabricacao_esperada.strip().upper():
+            motivos.append("fabricação divergente do esperado para este lote")
+
+    if validade_esperada is not None:
+        if dados.get("validade") != validade_esperada.strip().upper():
+            motivos.append("validade divergente do esperado para este lote")
 
     if dados.get("validade") is not None:
         validade = _parse_mes_ano(dados["validade"])
@@ -175,9 +184,10 @@ def validar_dados(dados, lote_mae):
     return {"aprovado": len(motivos) == 0, "motivos": motivos}
 
 
-
-def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None):
-    
+def verificar_embalagem(
+    caminho_imagem, lote_mae, tipo_embalagem, roi=None,
+    fabricacao_esperada=None, validade_esperada=None,
+):
     extratores = {
         "cartucho": extrair_dados_cartucho,
         "blister": extrair_dados_blister,
@@ -192,7 +202,11 @@ def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None):
     imagem_tratada = preprocessar_imagem(frame, roi=roi)
     texto = extrair_texto(imagem_tratada)
     dados = extratores[tipo_embalagem](texto)
-    resultado_validacao = validar_dados(dados, lote_mae)
+    resultado_validacao = validar_dados(
+        dados, lote_mae,
+        fabricacao_esperada=fabricacao_esperada,
+        validade_esperada=validade_esperada,
+    )
 
     return {
         "texto_bruto_ocr": texto,
@@ -202,40 +216,10 @@ def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None):
     }
 
 
-def debug_salvar_etapas(caminho_imagem, prefixo="debug", roi=None, tipo_embalagem=None):
-    
-    frame = cv2.imread(caminho_imagem)
-    if frame is None:
-        raise FileNotFoundError(f"Imagem não encontrada: {caminho_imagem}")
-
-    if roi is not None:
-        x, y, w, h = roi
-        frame = frame[y:y + h, x:x + w]
-    cv2.imwrite(f"{prefixo}_1_recorte.png", frame)
-
-    cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    cinza = cv2.resize(cinza, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    cv2.imwrite(f"{prefixo}_2_cinza.png", cinza)
-
-    _, binarizado = cv2.threshold(
-        cinza, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
-    )
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
-    fechado = cv2.morphologyEx(binarizado, cv2.MORPH_CLOSE, kernel)
-    cv2.imwrite(f"{prefixo}_3_binarizado.png", fechado)
-
-    texto = extrair_texto(fechado)
-    print(f"Etapas salvas com prefixo '{prefixo}_*.png' -- confira cada uma.")
-    print("Texto BRUTO do OCR (sem correção):", repr(texto))
-
-    if tipo_embalagem is not None:
-        extratores = {"cartucho": extrair_dados_cartucho, "blister": extrair_dados_blister}
-        dados = extratores[tipo_embalagem](texto)
-        print("Dados JÁ CORRIGIDOS pelo template:", dados)
-
-
 if __name__ == "__main__":
-    
-    print(verificar_embalagem(caminho_imagem="teste12.png", lote_mae="L4R0818", tipo_embalagem="cartucho", roi=(350, 650, 600, 300)))
-    
-   
+    resultado = verificar_embalagem(
+        "teste1.png", lote_mae="L4R0818", tipo_embalagem="cartucho",
+        roi=(350, 650, 600, 300),
+        fabricacao_esperada="F0325", validade_esperada="V0327",
+    )
+    print(resultado)
