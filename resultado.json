@@ -1,0 +1,13 @@
+{
+  "texto_bruto_ocr": "",
+  "dados_lidos": {
+    "lote": null,
+    "fabricacao": null,
+    "validade": null
+  },
+  "lote_mae": "L5Q8846",
+  "aprovado": false,
+  "motivos": [
+    "lote não identificado pelo OCR"
+  ]
+}
