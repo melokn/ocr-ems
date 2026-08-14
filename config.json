@@ -1,0 +1,8 @@
+{
+  "lote_mae": "L5P9500",
+  "fabricacao_esperada": "F0726",
+  "validade_esperada": "V0728",
+  "tipo_embalagem": "cartucho",
+  "intervalo_sensor_camera": 0.0,
+  "intervalo_camera_rele": 0.3
+}

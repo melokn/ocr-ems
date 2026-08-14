@@ -1,13 +1,11 @@
 {
-  "texto_bruto_ocr": "",
+  "texto_bruto_ocr": "1508846\n26\n07 28",
   "dados_lidos": {
-    "lote": null,
-    "fabricacao": null,
-    "validade": null
+    "lote": "L5Q8846",
+    "fabricacao": "F0726",
+    "validade": "V0728"
   },
   "lote_mae": "L5Q8846",
-  "aprovado": false,
-  "motivos": [
-    "lote não identificado pelo OCR"
-  ]
+  "aprovado": true,
+  "motivos": []
 }
