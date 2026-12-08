@@ -1,0 +1,125 @@
+"""Local inspection prototype. No physical reject output is enabled."""
+import json, os, sqlite3, threading, time, re
+from pathlib import Path
+from flask import Flask, jsonify, request, Response, render_template
+ROOT = Path(__file__).resolve().parent
+DB = Path(os.environ.get("OCR_DB", str(ROOT / "inspection.sqlite3")))
+app = Flask(__name__, template_folder="web")
+lock = threading.Lock()
+state = {"running": False, "busy": False, "fault": None}
+def connect():
+    c = sqlite3.connect(DB, timeout=5)
+    c.row_factory = sqlite3.Row
+    return c
+def init():
+    with connect() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE IF NOT EXISTS recipe (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS inspection (id INTEGER PRIMARY KEY, created REAL, data TEXT, photo BLOB)")
+def recipe():
+    with connect() as c:
+        r = c.execute("SELECT data FROM recipe WHERE id=1").fetchone()
+    return json.loads(r[0]) if r else None
+def snapshot():
+    with connect() as c:
+        rows = c.execute("SELECT id,created,data FROM inspection ORDER BY id DESC LIMIT 1").fetchone()
+        counts = c.execute("SELECT count(*), coalesce(sum(json_extract(data,'$.aprovado')=1),0) FROM inspection").fetchone()
+    return dict(state, recipe=recipe(), total=counts[0], approved=counts[1], rejected=counts[0]-counts[1],
+                last=dict(id=rows[0], created=rows[1], **json.loads(rows[2])) if rows else None)
+@app.get("/")
+def index(): return render_template("index.html")
+@app.get("/api/status")
+def status(): return jsonify(snapshot())
+@app.get("/api/receita")
+def get_recipe(): return jsonify(recipe())
+@app.put("/api/receita")
+def put_recipe():
+    d = request.get_json(silent=True) or {}
+    try:
+        r = {k:str(d[k]).strip().upper() for k in ("lote_mae","fabricacao_esperada","validade_esperada")}
+        r["tipo_embalagem"] = d["tipo_embalagem"]
+        if r["tipo_embalagem"] not in ("cartucho","blister") or not re.fullmatch(r"[A-Z][0-9][A-Z][0-9]{4}",r["lote_mae"]): raise ValueError()
+        for k,p in (("fabricacao_esperada","F"),("validade_esperada","V")):
+            if k=="fabricacao_esperada" and r["tipo_embalagem"]=="blister": r[k]=None; continue
+            if not re.fullmatch(p+r"(0[1-9]|1[0-2])[0-9]{2}",r[k]): raise ValueError()
+        if r["fabricacao_esperada"] and r["fabricacao_esperada"][3:]+r["fabricacao_esperada"][1:3] >= r["validade_esperada"][3:]+r["validade_esperada"][1:3]: raise ValueError()
+    except (KeyError,ValueError,TypeError): return jsonify(error="Receita inválida"),400
+    with lock:
+        if state["running"] or state["busy"]: return jsonify(error="Pause e aguarde a inspeção"),409
+        with connect() as c: c.execute("INSERT OR REPLACE INTO recipe VALUES(1,?)",(json.dumps(r),))
+    return jsonify(r)
+@app.post("/api/operacao/<action>")
+def operation(action):
+    with lock:
+        if action=="pausar": state["running"]=False
+        elif action=="iniciar":
+            if not recipe() or state["busy"]: return jsonify(error="Configure a receita e aguarde"),409
+            state.update(running=True,fault=None)
+        else: return jsonify(error="Comando inválido"),404
+    return jsonify(state)
+def inspect(simulate=None):
+    with lock:
+        if not state["running"] or state["busy"]: return False
+        state["busy"]=True
+        r=recipe()
+    start=time.monotonic()
+    photo=None
+    try:
+        if simulate is not None:
+            result={"aprovado":simulate,"motivos":[] if simulate else ["Reprovação simulada"],"dados_lidos":{"lote":r["lote_mae"] if simulate else None},"simulado":True}
+        else:
+            import cv2, ocr
+            if not ocr.TEMPLATES_DIGITOS or not ocr.TEMPLATES_LETRAS: raise RuntimeError("Templates OCR ausentes")
+            result=ocr.verificar_embalagem_ao_vivo(roi="auto",**{k:r[k] for k in ("lote_mae","tipo_embalagem","fabricacao_esperada","validade_esperada")})
+            ok, buf=cv2.imencode(".jpg",result.pop("imagem_tratada"))
+            if not ok: raise RuntimeError("Falha ao codificar imagem")
+            photo=buf.tobytes()
+    except Exception as e:
+        result={"aprovado":False,"motivos":["Falha de inspeção: "+str(e)],"dados_lidos":None}
+        with lock: state.update(running=False,fault=str(e))
+    try:
+        result.update(receita=r,latencia_ms=round((time.monotonic()-start)*1000))
+        with connect() as c: c.execute("INSERT INTO inspection(created,data,photo) VALUES(?,?,?)",(time.time(),json.dumps(result),photo))
+    except Exception as e:
+        with lock: state.update(running=False,fault=str(e))
+    finally:
+        with lock: state["busy"]=False
+    return True
+@app.post("/api/simular/<kind>")
+def simulate(kind):
+    if os.environ.get("OCR_SIMULATION")!="1" or kind not in ("ok","fail"): return "",404
+    return ("",202) if inspect(kind=="ok") else ("",409)
+@app.get("/api/foto/<int:id>")
+def photo(id):
+    with connect() as c: row=c.execute("SELECT photo FROM inspection WHERE id=?",(id,)).fetchone()
+    return Response(row[0],mimetype="image/jpeg") if row and row[0] else ("",404)
+@app.get("/api/historico")
+def history():
+    with connect() as c: rows=c.execute("SELECT id,created,data FROM inspection ORDER BY id DESC LIMIT 100").fetchall()
+    return jsonify([dict(id=x[0],created=x[1],**json.loads(x[2])) for x in rows])
+@app.get("/api/events")
+def events():
+    def stream():
+        previous=None
+        while True:
+            data=json.dumps(snapshot(),ensure_ascii=False)
+            if data!=previous:
+                yield "data: "+data+"\n\n"
+                previous=data
+            else: yield ": heartbeat\n\n"
+            time.sleep(.15)
+    return Response(stream(),mimetype="text/event-stream",headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+def sensor_loop():
+    from gpiozero import Button
+    sensor=Button(int(os.environ.get("OCR_SENSOR_PIN","17")),pull_up=True,bounce_time=.02)
+    def trigger():
+        if state["running"]:
+            if not inspect():
+                with lock: state.update(running=False,fault="Sensor acionado durante inspeção")
+    sensor.when_pressed=lambda: threading.Thread(target=trigger,daemon=True).start()
+    threading.Event().wait()
+if __name__=="__main__":
+    init()
+    if os.environ.get("OCR_SIMULATION")!="1":
+        threading.Thread(target=sensor_loop,daemon=True).start()
+    app.run(host="127.0.0.1",port=5000,threaded=True,use_reloader=False)
