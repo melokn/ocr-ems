@@ -6,7 +6,52 @@ ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("OCR_DB", str(ROOT / "inspection.sqlite3")))
 app = Flask(__name__, template_folder="web")
 lock = threading.Lock()
-state = {"running": False, "busy": False, "fault": None}
+pendentes = {}
+sequencia = 0
+
+def cancelar_rejeicoes():
+    for temporizador in pendentes.values():
+        temporizador.cancel()
+    pendentes.clear()
+    state["pulso_simulado"] = False
+
+def agendar_rejeicao(inicio, receita):
+    global sequencia
+    prazo = inicio + receita["atraso_rejeicao_ms"] / 1000
+    with lock:
+        if not state["running"]: return "cancelada"
+        if time.monotonic() >= prazo:
+            state.update(running=False, fault="Prazo de rejeição excedido")
+            cancelar_rejeicoes()
+            return "prazo_excedido"
+        sequencia += 1
+        identificador = sequencia
+        def finalizar():
+            with lock:
+                if identificador not in pendentes: return
+                pendentes.pop(identificador)
+                state["pulso_simulado"] = False
+        def disparar():
+            with lock:
+                if identificador not in pendentes or not state["running"]: return
+                atraso = (time.monotonic() - prazo) * 1000
+                if atraso > 50 or state["pulso_simulado"]:
+                    state.update(running=False, fault="Falha de temporização da rejeição")
+                    cancelar_rejeicoes()
+                    return
+                state["rejeicoes_simuladas"] += 1
+                state["pulso_simulado"] = True
+                state["ultimo_atraso_ms"] = round((time.monotonic()-inicio)*1000)
+                temporizador = threading.Timer(receita["duracao_pulso_ms"]/1000, finalizar)
+                temporizador.daemon = True
+                pendentes[identificador] = temporizador
+                temporizador.start()
+        temporizador = threading.Timer(max(0, prazo-time.monotonic()), disparar)
+        temporizador.daemon = True
+        pendentes[identificador] = temporizador
+        temporizador.start()
+        return "agendada_simulacao"
+state = {"running": False, "busy": False, "fault": None, "pulso_simulado": False, "rejeicoes_simuladas": 0, "ultimo_atraso_ms": None}
 def connect():
     c = sqlite3.connect(DB, timeout=5)
     c.row_factory = sqlite3.Row
@@ -19,12 +64,12 @@ def init():
 def recipe():
     with connect() as c:
         r = c.execute("SELECT data FROM recipe WHERE id=1").fetchone()
-    return json.loads(r[0]) if r else None
+    return dict(atraso_rejeicao_ms=1100, duracao_pulso_ms=100) | json.loads(r[0]) if r else None
 def snapshot():
     with connect() as c:
         rows = c.execute("SELECT id,created,data FROM inspection ORDER BY id DESC LIMIT 1").fetchone()
         counts = c.execute("SELECT count(*), coalesce(sum(json_extract(data,'$.aprovado')=1),0) FROM inspection").fetchone()
-    return dict(state, recipe=recipe(), total=counts[0], approved=counts[1], rejected=counts[0]-counts[1],
+    return dict(state, rejeicoes_pendentes=len(pendentes), recipe=recipe(), total=counts[0], approved=counts[1], rejected=counts[0]-counts[1],
                 last=dict(id=rows[0], created=rows[1], **json.loads(rows[2])) if rows else None)
 @app.get("/")
 def index(): return render_template("index.html")
@@ -38,6 +83,10 @@ def put_recipe():
     try:
         r = {k:str(d[k]).strip().upper() for k in ("lote_mae","fabricacao_esperada","validade_esperada")}
         r["tipo_embalagem"] = d["tipo_embalagem"]
+        for campo, minimo, maximo in (("atraso_rejeicao_ms", 100, 5000), ("duracao_pulso_ms", 10, 500)):
+            valor = str(d[campo])
+            if not valor.isdecimal() or not minimo <= int(valor) <= maximo: raise ValueError()
+            r[campo] = int(valor)
         if r["tipo_embalagem"] not in ("cartucho","blister") or not re.fullmatch(r"[A-Z][0-9][A-Z][0-9]{4}",r["lote_mae"]): raise ValueError()
         for k,p in (("fabricacao_esperada","F"),("validade_esperada","V")):
             if k=="fabricacao_esperada" and r["tipo_embalagem"]=="blister": r[k]=None; continue
@@ -51,18 +100,20 @@ def put_recipe():
 @app.post("/api/operacao/<action>")
 def operation(action):
     with lock:
-        if action=="pausar": state["running"]=False
+        if action=="pausar":
+            state["running"]=False
+            cancelar_rejeicoes()
         elif action=="iniciar":
             if not recipe() or state["busy"]: return jsonify(error="Configure a receita e aguarde"),409
             state.update(running=True,fault=None)
         else: return jsonify(error="Comando inválido"),404
     return jsonify(state)
-def inspect(simulate=None):
+def inspect(simulate=None, inicio=None):
+    start = time.monotonic() if inicio is None else inicio
     with lock:
         if not state["running"] or state["busy"]: return False
         state["busy"]=True
         r=recipe()
-    start=time.monotonic()
     photo=None
     try:
         if simulate is not None:
@@ -76,9 +127,12 @@ def inspect(simulate=None):
             photo=buf.tobytes()
     except Exception as e:
         result={"aprovado":False,"motivos":["Falha de inspeção: "+str(e)],"dados_lidos":None}
-        with lock: state.update(running=False,fault=str(e))
+        with lock:
+            state.update(running=False,fault=str(e))
+            cancelar_rejeicoes()
     try:
         result.update(receita=r,latencia_ms=round((time.monotonic()-start)*1000))
+        result["rejeicao"] = agendar_rejeicao(start, r) if not result["aprovado"] else "desnecessaria"
         with connect() as c: c.execute("INSERT INTO inspection(created,data,photo) VALUES(?,?,?)",(time.time(),json.dumps(result),photo))
     except Exception as e:
         with lock: state.update(running=False,fault=str(e))
@@ -112,11 +166,13 @@ def events():
 def sensor_loop():
     from gpiozero import Button
     sensor=Button(int(os.environ.get("OCR_SENSOR_PIN","17")),pull_up=True,bounce_time=.02)
-    def trigger():
+    def trigger(inicio):
         if state["running"]:
-            if not inspect():
-                with lock: state.update(running=False,fault="Sensor acionado durante inspeção")
-    sensor.when_pressed=lambda: threading.Thread(target=trigger,daemon=True).start()
+            if not inspect(inicio=inicio):
+                with lock:
+                    state.update(running=False,fault="Sensor acionado durante inspeção")
+                    cancelar_rejeicoes()
+    sensor.when_pressed=lambda: threading.Thread(target=trigger,args=(time.monotonic(),),daemon=True).start()
     threading.Event().wait()
 if __name__=="__main__":
     init()
