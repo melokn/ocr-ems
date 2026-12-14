@@ -64,7 +64,7 @@ def init():
 def recipe():
     with connect() as c:
         r = c.execute("SELECT data FROM recipe WHERE id=1").fetchone()
-    return dict(atraso_rejeicao_ms=1100, duracao_pulso_ms=100) | json.loads(r[0]) if r else None
+    return dict(atraso_rejeicao_ms=1100, duracao_pulso_ms=100, prefixo_lote="L", prefixo_fabricacao="F", prefixo_validade="V") | json.loads(r[0]) if r else None
 def snapshot():
     with connect() as c:
         rows = c.execute("SELECT id,created,data FROM inspection ORDER BY id DESC LIMIT 1").fetchone()
@@ -86,13 +86,22 @@ def put_recipe():
     try:
         r = {k:str(d[k]).strip().upper() for k in ("lote_mae","fabricacao_esperada","validade_esperada")}
         r["tipo_embalagem"] = d["tipo_embalagem"]
+        for campo, chave, padrao, tamanho in (("lote_mae","prefixo_lote","L",6), ("fabricacao_esperada","prefixo_fabricacao","F",4), ("validade_esperada","prefixo_validade","V",4)):
+            prefixo = str(d.get(chave, padrao)).strip().upper()
+            if not re.fullmatch(r"[A-Z]", prefixo):
+                raise ValueError("Prefixo deve ser uma letra")
+            r[chave] = prefixo
+            if len(r[campo]) == tamanho:
+                r[campo] = prefixo + r[campo]
+            elif r[campo] and not r[campo].startswith(prefixo):
+                raise ValueError("Prefixo divergente em " + campo)
         for campo, minimo, maximo in (("atraso_rejeicao_ms", 100, 5000), ("duracao_pulso_ms", 10, 500)):
             valor = str(d[campo])
             if not valor.isdecimal() or not minimo <= int(valor) <= maximo: raise ValueError(f"{campo}: informe um inteiro entre {minimo} e {maximo} ms")
             r[campo] = int(valor)
         if r["tipo_embalagem"] not in ("cartucho","blister"): raise ValueError("Tipo de embalagem inválido")
         if not re.fullmatch(r"[A-Z][0-9][A-Z][0-9]{4}",r["lote_mae"]): raise ValueError("Lote inválido. Exemplo: L5P9500")
-        for k,p in (("fabricacao_esperada","F"),("validade_esperada","V")):
+        for k,p in (("fabricacao_esperada",r["prefixo_fabricacao"]),("validade_esperada",r["prefixo_validade"])):
             if k=="fabricacao_esperada" and r["tipo_embalagem"]=="blister": r[k]=None; continue
             if not re.fullmatch(p+r"(0[1-9]|1[0-2])[0-9]{2}",r[k]): raise ValueError(f"{k}: use o formato {p}MMAA, com mês de 01 a 12")
         if r["fabricacao_esperada"] and r["fabricacao_esperada"][3:]+r["fabricacao_esperada"][1:3] >= r["validade_esperada"][3:]+r["validade_esperada"][1:3]: raise ValueError("Validade deve ser posterior à fabricação")
