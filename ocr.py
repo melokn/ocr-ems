@@ -1,8 +1,6 @@
 import os
 import cv2
-import pytesseract
-
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+from time import perf_counter
 
 def capturar_da_webcam(indice=0, descartar_frames=5):
     cap = cv2.VideoCapture(indice)
@@ -17,7 +15,7 @@ def capturar_da_webcam(indice=0, descartar_frames=5):
     return frame
 
 def detectar_roi_automatico(frame, margem=30, area_minima_relativa=0.0001):
-    cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    cinza = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     binarizado = cv2.adaptiveThreshold(cinza, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, blockSize=51, C=15)
     invertida = cv2.bitwise_not(binarizado)
     n_labels, _, stats, _ = cv2.connectedComponentsWithStats(invertida, connectivity=8)
@@ -46,6 +44,8 @@ def preprocessar_imagem(frame, roi=None):
         roi = detectar_roi_automatico(frame)
     if roi is not None:
         x, y, w, h = roi
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > frame.shape[1] or y + h > frame.shape[0]:
+            raise ValueError('ROI fora dos limites da imagem')
         frame = frame[y:y + h, x:x + w]
     cinza = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     altura = cinza.shape[0]
@@ -61,6 +61,14 @@ def preprocessar_imagem(frame, roi=None):
     return binarizado
 
 def extrair_texto(imagem_processada):
+    import pytesseract
+    caminho = os.environ.get('TESSERACT_CMD')
+    if not caminho and os.name == 'nt':
+        padrao = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+        if os.path.isfile(padrao):
+            caminho = padrao
+    if caminho:
+        pytesseract.pytesseract.tesseract_cmd = caminho
     config = '--psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
     texto = pytesseract.image_to_string(imagem_processada, config=config)
     return texto.strip()
@@ -68,6 +76,14 @@ TEMPLATE_LOTE = 'LDLDDDD'
 TEMPLATE_DATA = 'LDDDD'
 PASTA_TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'templates')
 LIMIAR_CONFIANCA = 0.6
+
+def _normalizar_para_comparacao(imagem, tamanho=64):
+    h, w = imagem.shape
+    escala = tamanho / max(h, w)
+    nova_w, nova_h = (max(1, int(w * escala)), max(1, int(h * escala)))
+    redimensionada = cv2.resize(imagem, (nova_w, nova_h), interpolation=cv2.INTER_AREA)
+    canvas = cv2.copyMakeBorder(redimensionada, (tamanho - nova_h) // 2, tamanho - nova_h - (tamanho - nova_h) // 2, (tamanho - nova_w) // 2, tamanho - nova_w - (tamanho - nova_w) // 2, cv2.BORDER_CONSTANT, value=255)
+    return canvas
 
 def _carregar_templates(pasta):
     templates = {}
@@ -79,7 +95,7 @@ def _carregar_templates(pasta):
         caractere = os.path.splitext(nome_arquivo)[0].split('_')[0]
         imagem = cv2.imread(os.path.join(pasta, nome_arquivo), cv2.IMREAD_GRAYSCALE)
         if imagem is not None:
-            templates.setdefault(caractere, []).append(imagem)
+            templates.setdefault(caractere, []).append(_normalizar_para_comparacao(imagem))
     return templates
 TEMPLATES_DIGITOS = _carregar_templates(os.path.join(PASTA_TEMPLATES, 'digitos'))
 TEMPLATES_LETRAS = _carregar_templates(os.path.join(PASTA_TEMPLATES, 'letras'))
@@ -140,14 +156,6 @@ def _segmentar_por_linhas(imagem_binaria, n_linhas_esperadas, area_minima_relati
         linhas.append(recortes)
     return linhas
 
-def _normalizar_para_comparacao(imagem, tamanho=64):
-    h, w = imagem.shape
-    escala = tamanho / max(h, w)
-    nova_w, nova_h = (max(1, int(w * escala)), max(1, int(h * escala)))
-    redimensionada = cv2.resize(imagem, (nova_w, nova_h), interpolation=cv2.INTER_AREA)
-    canvas = cv2.copyMakeBorder(redimensionada, (tamanho - nova_h) // 2, tamanho - nova_h - (tamanho - nova_h) // 2, (tamanho - nova_w) // 2, tamanho - nova_w - (tamanho - nova_w) // 2, cv2.BORDER_CONSTANT, value=255)
-    return canvas
-
 def _reconhecer_caractere(imagem_caractere, tipo_esperado):
     candidatos = TEMPLATES_DIGITOS if tipo_esperado == 'D' else TEMPLATES_LETRAS
     if not candidatos:
@@ -157,8 +165,7 @@ def _reconhecer_caractere(imagem_caractere, tipo_esperado):
     melhor_score = -1.0
     for caractere, exemplos in candidatos.items():
         for template in exemplos:
-            template_norm = _normalizar_para_comparacao(template)
-            resultado = cv2.matchTemplate(alvo, template_norm, cv2.TM_CCOEFF_NORMED)
+            resultado = cv2.matchTemplate(alvo, template, cv2.TM_CCOEFF_NORMED)
             score = resultado.max()
             if score > melhor_score:
                 melhor_score = score
@@ -229,24 +236,42 @@ def validar_dados(dados, lote_mae, fabricacao_esperada=None, validade_esperada=N
                 motivos.append('fabricação não é anterior à validade')
     return {'aprovado': len(motivos) == 0, 'motivos': motivos}
 
-def _processar_frame(frame, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None):
+def _processar_frame(frame, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False):
+    tempos = {}
+    inicio = perf_counter()
     extratores = {'cartucho': extrair_dados_cartucho, 'blister': extrair_dados_blister}
     if tipo_embalagem not in extratores:
         raise ValueError('tipo_embalagem deve ser "cartucho" ou "blister"')
     imagem_tratada = preprocessar_imagem(frame, roi=roi)
+    tempos["preprocessamento"] = round((perf_counter() - inicio) * 1000, 2)
+    inicio = perf_counter()
     dados = extratores[tipo_embalagem](imagem_tratada)
+    tempos["reconhecimento"] = round((perf_counter() - inicio) * 1000, 2)
+    inicio = perf_counter()
     resultado_validacao = validar_dados(dados, lote_mae, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada)
-    return {'texto_bruto_ocr': extrair_texto(imagem_tratada), 'dados_lidos': dados, 'lote_mae': lote_mae, 'imagem_tratada': imagem_tratada, **resultado_validacao}
+    tempos['validacao'] = round((perf_counter() - inicio) * 1000, 2)
+    inicio = perf_counter()
+    texto = extrair_texto(imagem_tratada) if diagnostico else None
+    tempos['tesseract'] = round((perf_counter() - inicio) * 1000, 2)
+    return {'tempos_ms': tempos, 'texto_bruto_ocr': texto, 'dados_lidos': dados, 'lote_mae': lote_mae, 'imagem_tratada': imagem_tratada, **resultado_validacao}
 
-def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None):
+def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False):
+    inicio = perf_counter()
     frame = cv2.imread(caminho_imagem)
     if frame is None:
         raise FileNotFoundError(f'Imagem não encontrada: {caminho_imagem}')
-    return _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada)
+    captura = round((perf_counter() - inicio) * 1000, 2)
+    resultado = _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada, diagnostico=diagnostico)
+    resultado["tempos_ms"]["captura"] = captura
+    return resultado
 
-def verificar_embalagem_ao_vivo(lote_mae, tipo_embalagem, indice_camera=0, roi=None, fabricacao_esperada=None, validade_esperada=None):
+def verificar_embalagem_ao_vivo(lote_mae, tipo_embalagem, indice_camera=0, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False):
+    inicio = perf_counter()
     frame = capturar_da_webcam(indice_camera)
-    return _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada)
+    captura = round((perf_counter() - inicio) * 1000, 2)
+    resultado = _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada, diagnostico=diagnostico)
+    resultado["tempos_ms"]["captura"] = captura
+    return resultado
 
 # import RPi.GPIO as GPIO
 # import time
