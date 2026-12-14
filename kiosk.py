@@ -72,7 +72,10 @@ def snapshot():
     return dict(state, rejeicoes_pendentes=len(pendentes), recipe=recipe(), total=counts[0], approved=counts[1], rejected=counts[0]-counts[1],
                 last=dict(id=rows[0], created=rows[1], **json.loads(rows[2])) if rows else None)
 @app.get("/")
-def index(): return render_template("index.html")
+def index():
+    resposta = app.make_response(render_template("index.html", simulacao=os.environ.get("OCR_SIMULATION")=="1"))
+    resposta.headers["Cache-Control"] = "no-store"
+    return resposta
 @app.get("/api/status")
 def status(): return jsonify(snapshot())
 @app.get("/api/receita")
@@ -85,14 +88,16 @@ def put_recipe():
         r["tipo_embalagem"] = d["tipo_embalagem"]
         for campo, minimo, maximo in (("atraso_rejeicao_ms", 100, 5000), ("duracao_pulso_ms", 10, 500)):
             valor = str(d[campo])
-            if not valor.isdecimal() or not minimo <= int(valor) <= maximo: raise ValueError()
+            if not valor.isdecimal() or not minimo <= int(valor) <= maximo: raise ValueError(f"{campo}: informe um inteiro entre {minimo} e {maximo} ms")
             r[campo] = int(valor)
-        if r["tipo_embalagem"] not in ("cartucho","blister") or not re.fullmatch(r"[A-Z][0-9][A-Z][0-9]{4}",r["lote_mae"]): raise ValueError()
+        if r["tipo_embalagem"] not in ("cartucho","blister"): raise ValueError("Tipo de embalagem inválido")
+        if not re.fullmatch(r"[A-Z][0-9][A-Z][0-9]{4}",r["lote_mae"]): raise ValueError("Lote inválido. Exemplo: L5P9500")
         for k,p in (("fabricacao_esperada","F"),("validade_esperada","V")):
             if k=="fabricacao_esperada" and r["tipo_embalagem"]=="blister": r[k]=None; continue
-            if not re.fullmatch(p+r"(0[1-9]|1[0-2])[0-9]{2}",r[k]): raise ValueError()
-        if r["fabricacao_esperada"] and r["fabricacao_esperada"][3:]+r["fabricacao_esperada"][1:3] >= r["validade_esperada"][3:]+r["validade_esperada"][1:3]: raise ValueError()
-    except (KeyError,ValueError,TypeError): return jsonify(error="Receita inválida"),400
+            if not re.fullmatch(p+r"(0[1-9]|1[0-2])[0-9]{2}",r[k]): raise ValueError(f"{k}: use o formato {p}MMAA, com mês de 01 a 12")
+        if r["fabricacao_esperada"] and r["fabricacao_esperada"][3:]+r["fabricacao_esperada"][1:3] >= r["validade_esperada"][3:]+r["validade_esperada"][1:3]: raise ValueError("Validade deve ser posterior à fabricação")
+    except ValueError as erro: return jsonify(error=str(erro)),400
+    except (KeyError,TypeError): return jsonify(error="Receita incompleta"),400
     with lock:
         if state["running"] or state["busy"]: return jsonify(error="Pause e aguarde a inspeção"),409
         with connect() as c: c.execute("INSERT OR REPLACE INTO recipe VALUES(1,?)",(json.dumps(r),))
@@ -104,7 +109,8 @@ def operation(action):
             state["running"]=False
             cancelar_rejeicoes()
         elif action=="iniciar":
-            if not recipe() or state["busy"]: return jsonify(error="Configure a receita e aguarde"),409
+            if not recipe(): return jsonify(error="Salve uma receita válida antes de iniciar"),409
+            if state["busy"]: return jsonify(error="Aguarde a inspeção atual"),409
             state.update(running=True,fault=None)
         else: return jsonify(error="Comando inválido"),404
     return jsonify(state)
@@ -141,8 +147,9 @@ def inspect(simulate=None, inicio=None):
     return True
 @app.post("/api/simular/<kind>")
 def simulate(kind):
-    if os.environ.get("OCR_SIMULATION")!="1" or kind not in ("ok","fail"): return "",404
-    return ("",202) if inspect(kind=="ok") else ("",409)
+    if os.environ.get("OCR_SIMULATION")!="1": return jsonify(error="Modo de simulação desativado"),403
+    if kind not in ("ok","fail"): return jsonify(error="Simulação inválida"),404
+    return (jsonify(ok=True),202) if inspect(kind=="ok") else (jsonify(error="Inicie a operação e aguarde a inspeção atual"),409)
 @app.get("/api/foto/<int:id>")
 def photo(id):
     with connect() as c: row=c.execute("SELECT photo FROM inspection WHERE id=?",(id,)).fetchone()
