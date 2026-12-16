@@ -56,59 +56,42 @@ def _segmentar_por_linhas(imagem_binaria, n_linhas_esperadas, area_minima_relati
     return linhas
 
 def segmentar_cartucho(imagem_binaria):
-    mascara = imagem_binaria < 128
-    altura, largura = mascara.shape
-    linhas_ativas = np.flatnonzero(mascara.sum(axis=1) >= 2)
-    if not linhas_ativas.size:
+    altura, largura = imagem_binaria.shape
+    if altura < 12 or largura < 14:
         return None
-    grupos = np.split(linhas_ativas, np.where(np.diff(linhas_ativas) > 1)[0] + 1)
-    # Une fragmentos verticais próximos sem presumir caracteres.
-    faixas = []
-    for grupo in grupos:
-        inicio, fim = int(grupo[0]), int(grupo[-1]) + 1
-        if faixas and inicio - faixas[-1][1] <= max(2, altura // 50):
-            faixas[-1][1] = fim
-        else:
-            faixas.append([inicio, fim])
-    if len(faixas) != 3:
-        return None
-    y0, y1 = faixas[0]
-    _, _, stats, _ = cv2.connectedComponentsWithStats(
-        mascara[y0:y1].astype(np.uint8), connectivity=8
-    )
-    caixas = sorted((int(x), int(w), int(h)) for x, y, w, h, area in stats[1:]
-                    if area >= 3 and h >= (y1-y0)*0.45)
-    if len(caixas) != 7:
-        return None
-    centros = np.array([x+w/2 for x,w,h in caixas])
-    passo, origem = np.polyfit(np.arange(7), centros, 1)
-    if passo < 3 or np.max(np.abs(centros - (origem + passo*np.arange(7)))) > passo*0.20:
-        return None
-    limites = np.rint(origem + passo*(np.arange(8)-0.5)).astype(int)
-    if limites[0] < 0 or limites[-1] > largura:
-        return None
+    imagem = cv2.resize(imagem_binaria, (round(largura * 120 / altura), 120), interpolation=cv2.INTER_NEAREST)
+    mascara = imagem < 128
+    projecao = mascara.sum(axis=1)
+    cortes = [0]
+    for centro in (40, 80):
+        cortes.append(centro - 9 + int(np.argmin(projecao[centro-9:centro+10])))
+    cortes.append(120)
     linhas = []
-    for (inicio, fim), ocupadas in zip(faixas, (range(7), (0,1,2,5,6), (0,1,2,5,6))):
+    passo = None
+    origem = None
+    for inicio, fim, posicoes in zip(cortes, cortes[1:], (range(7), (0,1,2,5,6), (0,1,2,5,6))):
         faixa = mascara[inicio:fim]
-        if faixa[:, :limites[0]].any() or faixa[:, limites[-1]:].any():
+        ativos = np.flatnonzero(faixa.sum(axis=0) >= 2)
+        if not ativos.size:
+            return None
+        grupos = np.split(ativos, np.where(np.diff(ativos)>2)[0]+1)
+        caixas = [(int(g[0]), int(g[-1])+1) for g in grupos if len(g)>max(2, imagem.shape[1]*0.015)]
+        if len(caixas) != len(posicoes):
+            return None
+        centros = np.array([(a+b)/2 for a,b in caixas])
+        passo_linha, origem_linha = np.polyfit(list(posicoes), centros, 1)
+        if passo_linha < 3 or np.max(np.abs(centros-(origem_linha+passo_linha*np.array(posicoes)))) > passo_linha*0.20:
+            return None
+        if passo is None:
+            passo, origem = passo_linha, origem_linha
+        elif abs(passo_linha-passo)>passo*0.15 or abs(origem_linha-origem)>passo*0.35:
             return None
         caracteres = []
-        for posicao in range(7):
-            esquerda, direita = limites[posicao:posicao+2]
-            celula = faixa[:, esquerda:direita]
-            ys, xs = np.where(celula)
-            if posicao not in ocupadas:
-                if xs.size:
-                    return None
-                continue
-            if not xs.size or ys.max()-ys.min()+1 < (fim-inicio)*0.45:
-                caracteres.append(None)
-                continue
-            if celula[:,0].any() or celula[:,-1].any():
+        for esquerda,direita in caixas:
+            ys,xs = np.where(faixa[:,esquerda:direita])
+            if not ys.size or ys.max()-ys.min()+1 < 0.45*(fim-inicio):
                 return None
-            recorte = imagem_binaria[inicio+ys.min():inicio+ys.max()+1,
-                                      esquerda+xs.min():esquerda+xs.max()+1]
-            caracteres.append(cv2.copyMakeBorder(recorte, 4, 4, 4, 4,
-                                                  cv2.BORDER_CONSTANT, value=255))
+            recorte = imagem[inicio+ys.min():inicio+ys.max()+1,esquerda:direita]
+            caracteres.append(cv2.copyMakeBorder(recorte,4,4,4,4,cv2.BORDER_CONSTANT,value=255))
         linhas.append(caracteres)
     return linhas
