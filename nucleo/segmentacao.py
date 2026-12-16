@@ -1,4 +1,5 @@
 import cv2
+import numpy as np
 
 def _segmentar_por_linhas(imagem_binaria, n_linhas_esperadas, area_minima_relativa=0.02):
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 1))
@@ -52,4 +53,62 @@ def _segmentar_por_linhas(imagem_binaria, n_linhas_esperadas, area_minima_relati
             y1 = min(fechada.shape[0], y + h + margem)
             recortes.append(fechada[y0:y1, x0:x1])
         linhas.append(recortes)
+    return linhas
+
+def segmentar_cartucho(imagem_binaria):
+    mascara = imagem_binaria < 128
+    altura, largura = mascara.shape
+    linhas_ativas = np.flatnonzero(mascara.sum(axis=1) >= 2)
+    if not linhas_ativas.size:
+        return None
+    grupos = np.split(linhas_ativas, np.where(np.diff(linhas_ativas) > 1)[0] + 1)
+    # Une fragmentos verticais próximos sem presumir caracteres.
+    faixas = []
+    for grupo in grupos:
+        inicio, fim = int(grupo[0]), int(grupo[-1]) + 1
+        if faixas and inicio - faixas[-1][1] <= max(2, altura // 50):
+            faixas[-1][1] = fim
+        else:
+            faixas.append([inicio, fim])
+    if len(faixas) != 3:
+        return None
+    y0, y1 = faixas[0]
+    _, _, stats, _ = cv2.connectedComponentsWithStats(
+        mascara[y0:y1].astype(np.uint8), connectivity=8
+    )
+    caixas = sorted((int(x), int(w), int(h)) for x, y, w, h, area in stats[1:]
+                    if area >= 3 and h >= (y1-y0)*0.45)
+    if len(caixas) != 7:
+        return None
+    centros = np.array([x+w/2 for x,w,h in caixas])
+    passo, origem = np.polyfit(np.arange(7), centros, 1)
+    if passo < 3 or np.max(np.abs(centros - (origem + passo*np.arange(7)))) > passo*0.20:
+        return None
+    limites = np.rint(origem + passo*(np.arange(8)-0.5)).astype(int)
+    if limites[0] < 0 or limites[-1] > largura:
+        return None
+    linhas = []
+    for (inicio, fim), ocupadas in zip(faixas, (range(7), (0,1,2,5,6), (0,1,2,5,6))):
+        faixa = mascara[inicio:fim]
+        if faixa[:, :limites[0]].any() or faixa[:, limites[-1]:].any():
+            return None
+        caracteres = []
+        for posicao in range(7):
+            esquerda, direita = limites[posicao:posicao+2]
+            celula = faixa[:, esquerda:direita]
+            ys, xs = np.where(celula)
+            if posicao not in ocupadas:
+                if xs.size:
+                    return None
+                continue
+            if not xs.size or ys.max()-ys.min()+1 < (fim-inicio)*0.45:
+                caracteres.append(None)
+                continue
+            if celula[:,0].any() or celula[:,-1].any():
+                return None
+            recorte = imagem_binaria[inicio+ys.min():inicio+ys.max()+1,
+                                      esquerda+xs.min():esquerda+xs.max()+1]
+            caracteres.append(cv2.copyMakeBorder(recorte, 4, 4, 4, 4,
+                                                  cv2.BORDER_CONSTANT, value=255))
+        linhas.append(caracteres)
     return linhas
