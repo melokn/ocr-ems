@@ -8,7 +8,7 @@ from nucleo.segmentacao import _segmentar_por_linhas
 from nucleo.reconhecimento import TEMPLATE_LOTE, TEMPLATE_DATA, LIMIAR_CONFIANCA, _reconhecer_caractere, _reconhecer_grupo, extrair_dados_cartucho, extrair_dados_blister
 from nucleo.validacao import _parse_mes_ano, validar_dados
 
-def _processar_frame(frame, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False):
+def _processar_frame(frame, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False, treinamento=False):
     tempos = {}
     inicio = perf_counter()
     extratores = {'cartucho': extrair_dados_cartucho, 'blister': extrair_dados_blister}
@@ -17,7 +17,7 @@ def _processar_frame(frame, lote_mae, tipo_embalagem, roi=None, fabricacao_esper
     imagem_tratada = preprocessar_imagem(frame, roi=roi)
     tempos["preprocessamento"] = round((perf_counter() - inicio) * 1000, 2)
     inicio = perf_counter()
-    dados = extratores[tipo_embalagem](imagem_tratada)
+    dados = extratores[tipo_embalagem](imagem_tratada, treinamento=treinamento)
     tempos["reconhecimento"] = round((perf_counter() - inicio) * 1000, 2)
     inicio = perf_counter()
     resultado_validacao = validar_dados(dados, lote_mae, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada)
@@ -27,21 +27,21 @@ def _processar_frame(frame, lote_mae, tipo_embalagem, roi=None, fabricacao_esper
     tempos['tesseract'] = round((perf_counter() - inicio) * 1000, 2)
     return {'tempos_ms': tempos, 'texto_bruto_ocr': texto, 'dados_lidos': dados, 'lote_mae': lote_mae, 'imagem_tratada': imagem_tratada, **resultado_validacao}
 
-def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False):
+def verificar_embalagem(caminho_imagem, lote_mae, tipo_embalagem, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False, treinamento=False):
     inicio = perf_counter()
     frame = cv2.imread(caminho_imagem)
     if frame is None:
         raise FileNotFoundError(f'Imagem não encontrada: {caminho_imagem}')
     captura = round((perf_counter() - inicio) * 1000, 2)
-    resultado = _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada, diagnostico=diagnostico)
+    resultado = _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada, diagnostico=diagnostico, treinamento=treinamento)
     resultado["tempos_ms"]["captura"] = captura
     return resultado
 
-def verificar_embalagem_ao_vivo(lote_mae, tipo_embalagem, indice_camera=0, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False):
+def verificar_embalagem_ao_vivo(lote_mae, tipo_embalagem, indice_camera=0, roi=None, fabricacao_esperada=None, validade_esperada=None, diagnostico=False, treinamento=False):
     inicio = perf_counter()
     frame = capturar_da_webcam(indice_camera)
     captura = round((perf_counter() - inicio) * 1000, 2)
-    resultado = _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada, diagnostico=diagnostico)
+    resultado = _processar_frame(frame, lote_mae, tipo_embalagem, roi=roi, fabricacao_esperada=fabricacao_esperada, validade_esperada=validade_esperada, diagnostico=diagnostico, treinamento=treinamento)
     resultado["tempos_ms"]["captura"] = captura
     return resultado
 
