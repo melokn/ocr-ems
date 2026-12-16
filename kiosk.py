@@ -135,7 +135,6 @@ def inspect(simulate=None, inicio=None):
             result={"aprovado":simulate,"motivos":[] if simulate else ["Reprovação simulada"],"dados_lidos":{"lote":r["lote_mae"] if simulate else None},"simulado":True}
         else:
             import cv2, ocr
-            if not ocr.TEMPLATES_DIGITOS or not ocr.TEMPLATES_LETRAS: raise RuntimeError("Templates OCR ausentes")
             result=ocr.verificar_embalagem_ao_vivo(roi="auto",**{k:r[k] for k in ("lote_mae","tipo_embalagem","fabricacao_esperada","validade_esperada")})
             ok, buf=cv2.imencode(".jpg",result.pop("imagem_tratada"))
             if not ok: raise RuntimeError("Falha ao codificar imagem")
@@ -179,6 +178,58 @@ def events():
             else: yield ": heartbeat\n\n"
             time.sleep(.15)
     return Response(stream(),mimetype="text/event-stream",headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
+
+@app.post("/api/treinamento/imagem")
+def treinar_imagem():
+    if os.environ.get("OCR_SIMULATION") != "1":
+        return jsonify(error="Disponível apenas em simulação"), 403
+    import cv2, numpy as np, ocr
+    arquivo = request.files.get("imagem")
+    if not arquivo:
+        return jsonify(error="Envie uma imagem"), 400
+    dados = arquivo.read(8 * 1024 * 1024 + 1)
+    if len(dados) > 8 * 1024 * 1024:
+        return jsonify(error="Imagem excede 8 MB"), 413
+    frame = cv2.imdecode(np.frombuffer(dados, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None or frame.size > 36000000:
+        return jsonify(error="Imagem inválida ou muito grande"), 400
+    with lock:
+        if state["running"] or state["busy"]:
+            return jsonify(error="Pause a operação"), 409
+        r = recipe()
+        if not r:
+            return jsonify(error="Cadastre uma receita"), 409
+        state["busy"] = True
+    try:
+        resultado = ocr._processar_frame(frame, roi="auto", treinamento=True, **{k:r[k] for k in ("lote_mae","tipo_embalagem","fabricacao_esperada","validade_esperada")})
+        resultado.pop("imagem_tratada")
+        return jsonify(resultado)
+    finally:
+        with lock:
+            state["busy"] = False
+
+@app.get("/api/aprendizado/candidatos")
+def candidatos_aprendizado():
+    if os.environ.get("OCR_SIMULATION") != "1":
+        return jsonify(error="Disponível apenas em simulação"), 403
+    from nucleo.aprendizado import listar_candidatos
+    return jsonify(listar_candidatos())
+
+@app.post("/api/aprendizado/candidatos/<identificador>")
+def aprovar_candidato(identificador):
+    if os.environ.get("OCR_SIMULATION") != "1":
+        return jsonify(error="Disponível apenas em simulação"), 403
+    from nucleo.aprendizado import validar_candidato
+    dados = request.get_json(silent=True) or {}
+    with lock:
+        if state["running"] or state["busy"]:
+            return jsonify(error="Pause a operação"), 409
+        try:
+            resultado = validar_candidato(identificador, str(dados.get("caractere","")).upper(), dados.get("substituir"))
+            return jsonify(resultado=resultado)
+        except (ValueError, FileNotFoundError) as erro:
+            return jsonify(error=str(erro)), 400
+
 def sensor_loop():
     from gpiozero import Button
     sensor=Button(int(os.environ.get("OCR_SENSOR_PIN","17")),pull_up=True,bounce_time=.02)
