@@ -1,12 +1,14 @@
 import cv2
 from .biblioteca import TEMPLATES_DIGITOS, TEMPLATES_LETRAS, _normalizar_para_comparacao
-from .segmentacao import _segmentar_por_linhas
+from .segmentacao import _segmentar_por_linhas, segmentar_cartucho
 
 TEMPLATE_LOTE = 'LDLDDDD'
 TEMPLATE_DATA = 'LDDDD'
 LIMIAR_CONFIANCA = 0.6
 
 def _reconhecer_caractere(imagem_caractere, tipo_esperado):
+    if imagem_caractere is None or imagem_caractere.size == 0:
+        return None
     candidatos = TEMPLATES_DIGITOS if tipo_esperado == 'D' else TEMPLATES_LETRAS
     if not candidatos:
         return None
@@ -36,8 +38,8 @@ def _reconhecer_grupo(caracteres_imagem, template):
     return ''.join(resultado)
 
 def extrair_dados_cartucho(imagem_tratada):
-    linhas = _segmentar_por_linhas(imagem_tratada, n_linhas_esperadas=3)
-    if len(linhas) < 3:
+    linhas = segmentar_cartucho(imagem_tratada)
+    if linhas is None or len(linhas) != 3:
         return None
     return {'lote': _reconhecer_grupo(linhas[0], TEMPLATE_LOTE), 'fabricacao': _reconhecer_grupo(linhas[1], TEMPLATE_DATA), 'validade': _reconhecer_grupo(linhas[2], TEMPLATE_DATA)}
 
