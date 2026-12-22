@@ -230,6 +230,45 @@ def aprovar_candidato(identificador):
         except (ValueError, FileNotFoundError) as erro:
             return jsonify(error=str(erro)), 400
 
+@app.get("/api/aprendizado/biblioteca")
+def biblioteca_aprendizado():
+    if os.environ.get("OCR_SIMULATION") != "1":
+        return jsonify(error="Disponível apenas em simulação"), 403
+    from nucleo.biblioteca import raiz, trava_biblioteca
+    from nucleo.aprendizado import fila
+    with trava_biblioteca:
+        ativos = [{"tipo": tipo, "arquivo": p.name, "caractere": p.name.split("_")[0]}
+                  for tipo in ("letras", "digitos") for p in sorted((raiz / tipo).glob("*.png"))]
+    return jsonify(ativos=ativos, fila=fila.qsize())
+
+@app.get("/api/aprendizado/imagem/<tipo>/<arquivo>")
+def imagem_aprendizado(tipo, arquivo):
+    if os.environ.get("OCR_SIMULATION") != "1":
+        return "", 403
+    from flask import send_from_directory
+    from nucleo.biblioteca import raiz
+    if tipo not in ("letras", "digitos", "candidatos") or not re.fullmatch(r"[A-Za-z0-9_]+\.png", arquivo):
+        return "", 404
+    return send_from_directory(raiz / tipo, arquivo, mimetype="image/png")
+
+@app.delete("/api/aprendizado/candidatos/<identificador>")
+def descartar_candidato(identificador):
+    if os.environ.get("OCR_SIMULATION") != "1":
+        return "", 403
+    from nucleo.aprendizado import pasta, trava
+    if not re.fullmatch(r"[0-9a-f]{32}", identificador):
+        return jsonify(error="Identificador inválido"), 400
+    with lock:
+        if state["running"] or state["busy"]:
+            return jsonify(error="Pause a operação"), 409
+        with trava:
+            meta = pasta / (identificador + ".json")
+            if not meta.exists():
+                return jsonify(error="Candidato inexistente"), 404
+            meta.unlink()
+            (pasta / (identificador + ".png")).unlink(missing_ok=True)
+    return jsonify(ok=True)
+
 def sensor_loop():
     from gpiozero import Button
     sensor=Button(int(os.environ.get("OCR_SENSOR_PIN","17")),pull_up=True,bounce_time=.02)
